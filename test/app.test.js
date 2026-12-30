@@ -40,6 +40,7 @@ describe('Receiver App Logic', () => {
                     EventType: {
                         PAUSE: 'PAUSE',
                         PLAYING: 'PLAYING',
+                        REQUEST_STOP: 'REQUEST_STOP',
                         MEDIA_STATUS: 'MEDIA_STATUS'
                     }
                 },
@@ -55,6 +56,7 @@ describe('Receiver App Logic', () => {
                                 // Save callbacks to trigger them in tests
                                 if (event === 'PAUSE') global.mockPauseCb = cb;
                                 if (event === 'PLAYING') global.mockPlayingCb = cb;
+                                if (event === 'REQUEST_STOP') global.mockStopCb = cb;
                                 if (event === 'MEDIA_STATUS') global.mockMediaStatusCb = cb;
                             },
                             setMessageInterceptor: (type, cb) => {
@@ -235,14 +237,14 @@ describe('Receiver App Logic', () => {
         const p2 = handleLoadRequest(req2, 'dummy-v2.mp4');
 
         const [res1, res2] = await Promise.all([p1, p2]);
-        expect(res1.media.contentUrl).toBe('dummy-v2.mp4');
+        expect(res1).toBeNull();
         expect(res2.media.contentUrl).toBe('dummy-v2.mp4');
         expect(gaplessPlayer.addTrack).toHaveBeenCalledTimes(1);
         expect(gaplessPlayer.addTrack).toHaveBeenCalledWith('http://192.168.1.5:8080/audio/rain.opus');
     });
 
     it('should initialize the app correctly', () => {
-        window.dispatchEvent(new Event('load'));
+        document.dispatchEvent(new Event('DOMContentLoaded'));
         expect(document.body.contains(loadingEl)).toBe(true);
     });
 
@@ -263,6 +265,19 @@ describe('Receiver App Logic', () => {
         expect(gaplessPlayer.play).toHaveBeenCalled();
     });
 
+    it('should preserve paused state when retrying failed local track with fallback', async () => {
+        vi.spyOn(gaplessPlayer, 'pause').mockImplementation(() => {});
+        mockRequest.autoplay = false;
+        await handleLoadRequest(mockRequest, 'assets/dummy-v2.mp4');
+
+        initApp();
+        gaplessPlayer.onerror('http://192.168.1.5:8080/audio/rain.opus', 'Decode error');
+        expect(gaplessPlayer.addTrack).toHaveBeenCalledWith(
+            'https://blackbirdworks.github.io/bswn-cast-receiver/assets/rain.opus'
+        );
+        expect(gaplessPlayer.play).not.toHaveBeenCalled();
+    });
+
     it('should hide loading text if gaplessPlayer fails on a fallback track', () => {
         initApp();
         loadingEl.style.display = 'block';
@@ -273,17 +288,33 @@ describe('Receiver App Logic', () => {
         expect(loadingEl.style.display).toBe('none');
     });
 
-    it('should sync CAF paused/playing states with gaplessPlayer', () => {
+    it('should sync CAF paused/playing/stop states with gaplessPlayer and clear loading text', () => {
         vi.spyOn(gaplessPlayer, 'pause').mockImplementation(() => {});
+        vi.spyOn(gaplessPlayer, 'stop').mockImplementation(() => {});
         initApp();
-        
+
         // Trigger PAUSED
+        loadingEl.style.display = 'block';
+        loadingEl.textContent = 'Loading...';
         global.mockPauseCb();
         expect(gaplessPlayer.pause).toHaveBeenCalled();
-        
+        expect(loadingEl.style.display).toBe('none');
+        expect(loadingEl.textContent).toBe('');
+
         // Trigger PLAYING
+        vi.spyOn(gaplessPlayer, 'isPlaying').mockReturnValueOnce(true).mockReturnValueOnce(false);
         global.mockPlayingCb();
-        expect(gaplessPlayer.play).toHaveBeenCalled();
+        expect(gaplessPlayer.play).not.toHaveBeenCalled();
+        global.mockPlayingCb();
+        expect(gaplessPlayer.play).toHaveBeenCalledTimes(1);
+
+        // Trigger REQUEST_STOP
+        loadingEl.style.display = 'block';
+        loadingEl.textContent = 'Loading...';
+        global.mockStopCb();
+        expect(gaplessPlayer.stop).toHaveBeenCalled();
+        expect(loadingEl.style.display).toBe('none');
+        expect(loadingEl.textContent).toBe('');
     });
 
     it('should reinforce loop=true on MEDIA_STATUS', () => {
@@ -299,8 +330,98 @@ describe('Receiver App Logic', () => {
         expect(gaplessPlayer.useHTML5Audio).toBe(false);
     });
 
-    it('should configure 1s tick interval on Gapless5 to reduce idle wakeups', () => {
-        expect(gaplessPlayer.tickMS).toBe(1000);
+    it('should configure 10s tick interval on Gapless5 to reduce idle wakeups', () => {
+        expect(gaplessPlayer.tickMS).toBe(10000);
+    });
+
+    it('should disable crossfade on single-track WebAudio loops', () => {
+        expect(gaplessPlayer.crossfade).toBe(0);
+    });
+
+    it('should hide loading text when gaplessPlayer finishes loading', () => {
+        initApp();
+        loadingEl.style.display = 'block';
+        gaplessPlayer.onload();
+        expect(loadingEl.style.display).toBe('none');
+    });
+
+    it('should respect autoplay false for new and already-loaded tracks', async () => {
+        vi.spyOn(gaplessPlayer, 'pause').mockImplementation(() => {});
+        mockRequest.autoplay = false;
+
+        // New track: loads without calling play()
+        await handleLoadRequest(mockRequest, 'assets/dummy-v2.mp4');
+        expect(gaplessPlayer.removeAllTracks).toHaveBeenCalled();
+        expect(gaplessPlayer.addTrack).toHaveBeenCalledWith('test-url');
+        expect(gaplessPlayer.play).not.toHaveBeenCalled();
+
+        // Already-loaded track: pauses and hides loading UI
+        mockRequest.media.contentId = 'test-id';
+        mockRequest.media.contentUrl = 'test-url';
+        vi.spyOn(gaplessPlayer, 'getTrack').mockReturnValue('test-url');
+        vi.spyOn(gaplessPlayer, 'currentLength').mockReturnValue(5000);
+        await handleLoadRequest(mockRequest, 'assets/dummy-v2.mp4');
+        expect(gaplessPlayer.pause).toHaveBeenCalled();
+        expect(gaplessPlayer.play).not.toHaveBeenCalled();
+        expect(loadingEl.style.display).toBe('none');
+    });
+
+    it('should strip query strings with slashes before extracting fallback filename', async () => {
+        global.fetch.mockRejectedValue(new Error('Network error'));
+        mockRequest.media.contentUrl = 'http://192.168.1.5:8080/audio/rain.opus?a=b/c#frag';
+
+        await handleLoadRequest(mockRequest, 'dummy-v2.mp4');
+
+        expect(gaplessPlayer.addTrack).toHaveBeenCalledWith(
+            'https://blackbirdworks.github.io/bswn-cast-receiver/assets/rain.opus'
+        );
+    });
+
+    it('should handle LOAD requests safely when cast global is undefined', async () => {
+        const savedCast = global.cast;
+        delete global.cast;
+        try {
+            const result = await handleLoadRequest(mockRequest, 'assets/dummy-v2.mp4');
+            expect(result.media.contentUrl).toBe('assets/dummy-v2.mp4');
+            expect(result.media.streamType).toBeUndefined();
+        } finally {
+            global.cast = savedCast;
+        }
+    });
+
+    it('should route decodeAudioData rejections through gaplessPlayer.onerror fallback', async () => {
+        const savedContext = gaplessPlayer.context;
+        const decodeErr = new Error('Decode failed');
+        const originalDecode = vi.fn().mockRejectedValue(decodeErr);
+        gaplessPlayer.context = { decodeAudioData: originalDecode };
+        vi.spyOn(gaplessPlayer, 'getTrack').mockReturnValue('http://192.168.1.5:8080/audio/rain.opus');
+
+        try {
+            initApp();
+            const wrapped = gaplessPlayer.context.decodeAudioData;
+            initApp();
+            expect(gaplessPlayer.context.decodeAudioData).toBe(wrapped);
+
+            gaplessPlayer.context.decodeAudioData(new ArrayBuffer(8));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(originalDecode).toHaveBeenCalledTimes(1);
+            expect(gaplessPlayer.addTrack).toHaveBeenCalledWith(
+                'https://blackbirdworks.github.io/bswn-cast-receiver/assets/rain.opus'
+            );
+            expect(gaplessPlayer.play).toHaveBeenCalled();
+
+            // Stale rejection after switching tracks must not trigger fallback for the new track
+            gaplessPlayer.addTrack.mockClear();
+            gaplessPlayer.getTrack
+                .mockReturnValueOnce('http://192.168.1.5:8080/audio/rain.opus')
+                .mockReturnValueOnce('http://192.168.1.5:8080/audio/pink_noise.opus');
+            gaplessPlayer.context.decodeAudioData(new ArrayBuffer(8));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(gaplessPlayer.addTrack).not.toHaveBeenCalled();
+        } finally {
+            gaplessPlayer.context = savedContext;
+        }
     });
 
     it('should skip reloading when the requested track is already decoded in Gapless5', async () => {
@@ -314,6 +435,51 @@ describe('Receiver App Logic', () => {
         expect(gaplessPlayer.play).toHaveBeenCalled();
         expect(loadingEl.style.display).toBe('none');
         expect(loadingEl.textContent).toBe('');
+    });
+
+    it('should skip local HEAD probe when local or fallback track is already decoded and abort stale probe', async () => {
+        let abortCount = 0;
+        global.fetch.mockImplementationOnce(
+            (_url, { signal }) =>
+                new Promise((_resolve, reject) => {
+                    signal.addEventListener('abort', () => {
+                        abortCount++;
+                        const err = new Error('Aborted');
+                        err.name = 'AbortError';
+                        reject(err);
+                    });
+                })
+        );
+
+        const pendingReq = {
+            media: {
+                contentUrl: 'http://192.168.1.5:8080/audio/pink_noise.opus',
+                metadata: { title: 'Pink' }
+            }
+        };
+        const pendingPromise = handleLoadRequest(pendingReq, 'dummy-v2.mp4');
+
+        vi.spyOn(gaplessPlayer, 'currentLength').mockReturnValue(5000);
+        vi.spyOn(gaplessPlayer, 'getTrack').mockReturnValue(
+            'https://blackbirdworks.github.io/bswn-cast-receiver/assets/rain.opus'
+        );
+        global.fetch.mockClear();
+        loadingEl.style.display = 'none';
+
+        const decodedReq = {
+            media: {
+                contentUrl: 'http://192.168.1.5:8080/audio/rain.opus',
+                metadata: { title: 'Rain' }
+            }
+        };
+        await handleLoadRequest(decodedReq, 'dummy-v2.mp4');
+        const pendingRes = await pendingPromise;
+
+        expect(abortCount).toBe(1);
+        expect(pendingRes).toBeNull();
+        expect(global.fetch).not.toHaveBeenCalled();
+        expect(gaplessPlayer.addTrack).not.toHaveBeenCalled();
+        expect(loadingEl.style.display).toBe('none');
     });
 
     it('should pass targetAddressSpace local or loopback on local server HEAD probes', async () => {

@@ -3,6 +3,9 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 
 export default defineConfig({
   plugins: [viteSingleFile()],
+  build: {
+    modulePreload: false
+  },
   test: {
     environment: 'jsdom',
     coverage: {
@@ -11,7 +14,8 @@ export default defineConfig({
       thresholds: {
         lines: 100,
         functions: 100,
-        statements: 100
+        statements: 100,
+        branches: 90
       }
     }
   }

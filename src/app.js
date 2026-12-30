@@ -6,6 +6,7 @@ loadingEl.id = 'loading-text';
 
 // Track the current network request so we can abort it if the user spams next/prev
 let currentAbortController = null;
+let desiredAutoplay = true;
 let wakeLock = null;
 let visibilityDisconnectHandler = null;
 
@@ -32,16 +33,18 @@ export const gaplessPlayer = new Gapless5({
     loop: true,
     singleMode: true,
     useWebAudio: true,
-    useHTML5Audio: false,
-    crossfade: 100 // Smooth out any Opus decoding gaps by crossfading the loop point
+    useHTML5Audio: false
 });
-gaplessPlayer.tickMS = 1000;
+gaplessPlayer.tickMS = 10000;
 
 export const getFallbackUrl = (filename) => {
     return `https://blackbirdworks.github.io/bswn-cast-receiver/assets/${filename}`;
 };
 
-const extractFilename = (url) => url.substring(url.lastIndexOf('/') + 1).split(/[?#]/)[0];
+const extractFilename = (url) => {
+    const cleanUrl = url.split(/[?#]/)[0];
+    return cleanUrl.substring(cleanUrl.lastIndexOf('/') + 1);
+};
 
 const getTargetAddressSpace = (url) =>
     /^https?:\/\/((?:[^/:]+\.)?localhost|127\.\d+\.\d+\.\d+|\[::1\])(?::|\/|$)/i.test(url) ? 'loopback' : 'local';
@@ -51,15 +54,21 @@ const hideLoading = () => {
     loadingEl.textContent = '';
 };
 
-const loadAndPlayTrack = (url) => {
+const loadAndPlayTrack = (url, autoplay = true) => {
     if (gaplessPlayer.getTrack() === url && gaplessPlayer.currentLength() > 0) {
-        gaplessPlayer.play();
+        if (autoplay) {
+            gaplessPlayer.play();
+        } else {
+            gaplessPlayer.pause();
+        }
         hideLoading();
         return;
     }
     gaplessPlayer.removeAllTracks();
     gaplessPlayer.addTrack(url);
-    gaplessPlayer.play();
+    if (autoplay) {
+        gaplessPlayer.play();
+    }
 };
 
 export const handleLoadRequest = async (request, dummyUrl) => {
@@ -83,39 +92,59 @@ export const handleLoadRequest = async (request, dummyUrl) => {
         return null; // Reject the LOAD
     }
 
-    loadingEl.textContent = `Loading ${trackName || 'Audio'}...`;
-    loadingEl.style.display = 'block';
+    const isLocalUrl = /\/audio\//.test(url);
+    const fallbackUrl = isLocalUrl ? getFallbackUrl(extractFilename(url)) : null;
+    const loadedTrack = gaplessPlayer.currentLength() > 0 ? gaplessPlayer.getTrack() : '';
+    const alreadyDecodedUrl =
+        loadedTrack && (loadedTrack === url || (fallbackUrl && loadedTrack === fallbackUrl))
+            ? loadedTrack
+            : null;
 
-    // Abort any pending fetch request to prevent network congestion
-    if (currentAbortController) {
-        currentAbortController.abort();
-    }
-    const abortController = new AbortController();
-    currentAbortController = abortController;
-
-    // Hybrid Fallback: If this is a local phone URL, check if the phone is actually reachable.
-    if (/\/audio\//.test(url)) {
-        const filename = extractFilename(url);
-        const fallbackUrl = getFallbackUrl(filename);
-        const timeoutId = setTimeout(() => abortController.abort(), 2000);
-        try {
-            const testResponse = await fetch(url, {
-                method: 'HEAD',
-                signal: abortController.signal,
-                targetAddressSpace: getTargetAddressSpace(url)
-            });
-            if (!testResponse.ok) throw new Error(`HTTP ${testResponse.status}`);
-            console.log(`[BSWN] Local server is reachable! Using local network.`);
-        } catch (e) {
-            if (e.name === 'AbortError' && abortController !== currentAbortController) {
-                console.log(`[BSWN] Load request superseded by newer request. Aborting.`);
-            } else {
-                console.warn(`[BSWN] Local server unreachable (network/CORS/timeout). Using fallback:`, e.message);
-                url = fallbackUrl;
-            }
-        } finally {
-            clearTimeout(timeoutId);
+    if (alreadyDecodedUrl) {
+        if (currentAbortController) {
+            currentAbortController.abort();
         }
+        currentAbortController = null;
+        url = alreadyDecodedUrl;
+    } else {
+        loadingEl.textContent = `Loading ${trackName || 'Audio'}...`;
+        loadingEl.style.display = 'block';
+
+        // Abort any pending fetch request to prevent network congestion
+        if (currentAbortController) {
+            currentAbortController.abort();
+        }
+        const abortController = new AbortController();
+        currentAbortController = abortController;
+
+        // Hybrid Fallback: If this is a local phone URL, check if the phone is actually reachable.
+        if (isLocalUrl) {
+            const timeoutId = setTimeout(() => abortController.abort(), 2000);
+            try {
+                const testResponse = await fetch(url, {
+                    method: 'HEAD',
+                    signal: abortController.signal,
+                    targetAddressSpace: getTargetAddressSpace(url)
+                });
+                if (!testResponse.ok) throw new Error(`HTTP ${testResponse.status}`);
+                console.log(`[BSWN] Local server is reachable! Using local network.`);
+            } catch (e) {
+                if (e.name === 'AbortError' && abortController !== currentAbortController) {
+                    console.log(`[BSWN] Load request superseded by newer request. Aborting.`);
+                } else {
+                    console.warn(`[BSWN] Local server unreachable (network/CORS/timeout). Using fallback:`, e.message);
+                    url = fallbackUrl;
+                }
+            } finally {
+                clearTimeout(timeoutId);
+            }
+        }
+
+        // If a newer LOAD request came in while we were testing the network, abort this one
+        if (abortController !== currentAbortController) {
+            return null;
+        }
+        currentAbortController = null;
     }
 
     const isAudioOnly = request.media.contentType && request.media.contentType.startsWith('audio/');
@@ -126,16 +155,11 @@ export const handleLoadRequest = async (request, dummyUrl) => {
     request.media.contentUrl = finalDummyUrl;
     request.media.contentType = isAudioOnly ? 'audio/mp3' : 'video/mp4';
 
-    // If a newer LOAD request came in while we were testing the network, abort this one
-    if (abortController !== currentAbortController) {
-        return request;
-    }
-    currentAbortController = null;
-
     console.log(`[BSWN] Final playback URL (Gapless5): ${url}. Dummy for CAF: ${finalDummyUrl}`);
 
     // Let Gapless5 handle the actual gapless Web Audio playback
-    loadAndPlayTrack(url);
+    desiredAutoplay = request.autoplay !== false;
+    loadAndPlayTrack(url, desiredAutoplay);
 
     const el = document.getElementById('stealth-audio-player');
     if (el) {
@@ -144,7 +168,7 @@ export const handleLoadRequest = async (request, dummyUrl) => {
     }
 
     // Also set repeatMode on the request so CAF tracks it correctly
-    if (cast && cast.framework && cast.framework.messages) {
+    if (typeof cast !== 'undefined' && cast.framework && cast.framework.messages) {
         request.media.streamType = cast.framework.messages.StreamType.BUFFERED;
     }
 
@@ -156,13 +180,29 @@ export const initApp = () => {
     document.body.appendChild(loadingEl);
 
     gaplessPlayer.onplay = hideLoading;
+    gaplessPlayer.onload = hideLoading;
+
+    const ctx = gaplessPlayer.context;
+    if (ctx && typeof ctx.decodeAudioData === 'function' && !ctx._bswnDecodeWrapped) {
+        const originalDecode = ctx.decodeAudioData.bind(ctx);
+        ctx.decodeAudioData = (...args) => {
+            const trackAtDecodeStart = gaplessPlayer.getTrack();
+            return originalDecode(...args).catch((err) => {
+                if (gaplessPlayer.getTrack() === trackAtDecodeStart) {
+                    gaplessPlayer.onerror(trackAtDecodeStart, err);
+                }
+                return new Promise(() => {});
+            });
+        };
+        ctx._bswnDecodeWrapped = true;
+    }
 
     gaplessPlayer.onerror = (audioPath, error) => {
         console.error('[BSWN] Gapless5 playback error:', audioPath, error);
         if (audioPath && /\/audio\//.test(audioPath)) {
             const fallbackUrl = getFallbackUrl(extractFilename(audioPath));
             console.warn('[BSWN] Retrying failed local track with fallback:', fallbackUrl);
-            loadAndPlayTrack(fallbackUrl);
+            loadAndPlayTrack(fallbackUrl, desiredAutoplay);
             return;
         }
         hideLoading();
@@ -207,20 +247,36 @@ export const initApp = () => {
             playerManager.setMediaElement(stealthPlayer);
         }
 
-        // Sync CAF play/pause state with Gapless5 safely via PAUSE and PLAYING events
+        // Sync CAF play/pause/stop state with Gapless5 safely via PAUSE, PLAYING, and REQUEST_STOP events
         playerManager.addEventListener(
             cast.framework.events.EventType.PAUSE,
             () => {
                 console.log('[BSWN] CAF state PAUSED, pausing Gapless5');
+                desiredAutoplay = false;
                 gaplessPlayer.pause();
+                hideLoading();
             }
         );
-        
+
         playerManager.addEventListener(
             cast.framework.events.EventType.PLAYING,
             () => {
+                desiredAutoplay = true;
+                if (gaplessPlayer.isPlaying()) {
+                    return;
+                }
                 console.log('[BSWN] CAF state PLAYING, playing Gapless5');
                 gaplessPlayer.play();
+            }
+        );
+
+        playerManager.addEventListener(
+            cast.framework.events.EventType.REQUEST_STOP,
+            () => {
+                console.log('[BSWN] CAF state STOPPED, stopping Gapless5');
+                desiredAutoplay = false;
+                gaplessPlayer.stop();
+                hideLoading();
             }
         );
 
@@ -283,6 +339,6 @@ export const initApp = () => {
 };
 
 // Auto-init if we are in the browser
-if (typeof window !== 'undefined') {
-    window.addEventListener('load', initApp);
+if (typeof document !== 'undefined') {
+    document.addEventListener('DOMContentLoaded', initApp, { once: true });
 }
